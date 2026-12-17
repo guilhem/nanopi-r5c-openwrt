@@ -1,0 +1,50 @@
+From: "swing.chen" <swing.chen@ugreen.com>
+Date: Tue, 15 Dec 2026 13:41:41 +0800
+Subject: [PATCH net v2] r8169: order TX completion reads after observing cur_tx
+SPDX-License-Identifier: GPL-2.0-only
+
+Richard DeFrese observed TX stalls on an Orange Pi 5 Plus (RK3588,
+RTL8125B) running a Rockchip 6.1 kernel. He reproduced them by
+repeatedly reading 300 MiB over NFSv3 (rsize=131072), dropping the
+page cache before each read, with napi_defer_hard_irqs and
+gro_flush_timeout both set to zero.
+
+rtl8169_start_xmit() uses smp_wmb() to order descriptor stores before
+publishing cur_tx. In rtl_tx(), the control dependency on the value
+read by READ_ONCE(tp->cur_tx) does not order the subsequent load of
+opts1. On arm64, rtl_tx() can see the new cur_tx but read opts1 from
+before the driver set DescOwn. It can then reclaim and clear a
+descriptor the device has not yet processed, stalling TX until the
+watchdog fires.
+
+Use smp_load_acquire() to read cur_tx in rtl_tx(). This pairs with
+the existing smp_wmb() in rtl8169_start_xmit() and also orders the
+subsequent reads of the skb and BQL state.
+
+Richard saw stalls in 118 of 200 reads with the unmodified driver and
+none in 200 with just the acquire load. In a separate instrumented
+run, a stale read of opts1 preceded each of the 162 TX timeouts.
+No kernel selftests were run.
+
+Fixes: a0750138704a ("r8169: Use dma_rmb() and dma_wmb() for DescOwn checks")
+Cc: stable@vger.kernel.org
+Reported-by: Hanson Wang <hanson.wang@ugreen.com>
+Link: https://lore.kernel.org/netdev/20261118141130.2694997-1-hanson.wang@ugreen.com/
+Reported-by: Richard DeFrese <richard.defrese@proton.me>
+Closes: https://lore.kernel.org/netdev/20261213020948.1098190-1-richard.defrese@proton.me/
+Signed-off-by: swing.chen <swing.chen@ugreen.com>
+Link: https://lore.kernel.org/netdev/20261215054141.1102872-1-swing.chen@ugreen.com/
+
+---
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -5047,7 +5047,8 @@ static void rtl_tx(struct net_device *de
+ 
+ 	dirty_tx = tp->dirty_tx;
+ 
+-	while (READ_ONCE(tp->cur_tx) != dirty_tx) {
++	/* Pairs with smp_wmb() in rtl8169_start_xmit(). */
++	while (smp_load_acquire(&tp->cur_tx) != dirty_tx) {
+ 		unsigned int entry = dirty_tx % NUM_TX_DESC;
+ 		u32 status;
+ 

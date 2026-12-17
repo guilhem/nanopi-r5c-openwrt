@@ -1,0 +1,103 @@
+--- a/package/kernel/linux/Makefile
++++ b/package/kernel/linux/Makefile
+@@ -42,6 +42,7 @@
+ endef
+ 
+ define Build/Compile
++	+$(KERNEL_MAKE) M="$(TOPDIR)/../linux-$(LINUX_VERSION)/drivers/net/ethernet/realtek" r8169.ko
+ endef
+ 
+ define KernelPackage/depends
+--- a/package/kernel/linux/modules/netdevices.mk
++++ b/package/kernel/linux/modules/netdevices.mk
+@@ -1216,13 +1216,15 @@
+ 
+ 
+ define KernelPackage/r8169
++  VERSION:=$(LINUX_VERSION)-r3
++  EXTRA_DEPENDS+=,!kmod-r8125 (>=0),!kmod-r8125-rss (>=0)
+   SUBMENU:=$(NETWORK_DEVICES_MENU)
+   TITLE:=RealTek RTL-8169 PCI Gigabit Ethernet Adapter kernel support
+   DEPENDS:=@PCI_SUPPORT +kmod-mii +r8169-firmware +kmod-phy-realtek +kmod-mdio-devres
+   KCONFIG:= \
+     CONFIG_R8169 \
+     CONFIG_R8169_LEDS=y
+-  FILES:=$(LINUX_DIR)/drivers/net/ethernet/realtek/r8169.ko
++  FILES:=$(TOPDIR)/../linux-$(LINUX_VERSION)/drivers/net/ethernet/realtek/r8169.ko
+   AUTOLOAD:=$(call AutoProbe,r8169,1)
+   DEFAULT_VARIANT:=1
+ endef
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+@@ -147,6 +147,7 @@
+ endef
+ 
+ define KernelPackage/mt76-connac
++  EXTRA_DEPENDS+=,kmod-mt76-core (=$(LINUX_VERSION).$(PKG_VERSION)-r$(PKG_RELEASE))
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT7615/MT79xx wireless driver common code
+   HIDDEN:=1
+@@ -269,6 +270,7 @@
+ endef
+ 
+ define KernelPackage/mt792x-common
++  EXTRA_DEPENDS+=,kmod-mt76-connac (=$(LINUX_VERSION).$(PKG_VERSION)-r$(PKG_RELEASE))
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT792x wireless driver common code
+   HIDDEN:=1
+@@ -285,6 +287,7 @@
+ endef
+ 
+ define KernelPackage/mt7921-common
++  EXTRA_DEPENDS+=,kmod-mt792x-common (=$(LINUX_VERSION).$(PKG_VERSION)-r$(PKG_RELEASE))
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT7921 wireless driver common code
+   HIDDEN:=1
+@@ -309,9 +312,10 @@
+ endef
+ 
+ define KernelPackage/mt7921e
++  EXTRA_DEPENDS+=,kmod-mt7921-common (=$(LINUX_VERSION).$(PKG_VERSION)-r$(PKG_RELEASE))
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT7921e wireless driver
+-  DEPENDS+=@PCI_SUPPORT +kmod-mt7921-common
++  DEPENDS+=@PCI_SUPPORT +kmod-mt7921-common +kmod-mt7922-firmware
+   FILES:= $(PKG_BUILD_DIR)/mt7921/mt7921e.ko
+   AUTOLOAD:=$(call AutoProbe,mt7921e)
+ endef
+--- a/package/kernel/r8125/Makefile
++++ b/package/kernel/r8125/Makefile
+@@ -2,7 +2,7 @@
+ 
+ PKG_NAME:=r8125
+ PKG_VERSION:=9.016.01
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.bz2
+ PKG_SOURCE_URL:=https://github.com/openwrt/rtl8125/releases/download/$(PKG_VERSION)
+@@ -29,6 +29,7 @@
+ define KernelPackage/r8125-rss
+ $(call KernelPackage/r8125)
+   CONFLICTS:=kmod-r8125
++  EXTRA_DEPENDS+=,!kmod-r8169 (>=0),!kmod-r8125 (>=0)
+   TITLE+= (RSS)
+   VARIANT:=rss
+ endef
+@@ -44,6 +45,7 @@
+ 		$(PKG_MAKE_FLAGS) \
+ 		M="$(PKG_BUILD_DIR)/src" \
+ 		modules
++	$(if $(filter rss,$(BUILD_VARIANT)),grep -qw -- -DENABLE_MULTIPLE_TX_QUEUE "$(PKG_BUILD_DIR)/src/.r8125_n.o.cmd")
+ endef
+ 
+ $(eval $(call KernelPackage,r8125))

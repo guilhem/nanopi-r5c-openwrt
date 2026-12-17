@@ -1,0 +1,1846 @@
+Subject: [PATCH] r8169: backport RTL8125B receive-side scaling to OpenWrt 25.12.6
+SPDX-License-Identifier: GPL-2.0-only
+
+This backport targets Linux 6.12.112 after OpenWrt's generic 780 and 785
+Realtek backports. Keep the existing PHY and ethtool setup, including the
+PHY link interrupt, 16-bit XID and probe error handling. The newer SFP and
+phylink code is absent on this kernel.
+
+Javen Xu <javen_xu@realsil.com.cn> introduced multi-queue NAPI, MSI-X,
+RSS and ethtool channel reporting for the RTL8127 in Linux. The relevant
+commits follow in application order. The separate ethtool_ops relocation
+is unnecessary on this branch.
+
+Link: https://github.com/torvalds/linux/commit/36af5aac95457729afa6a1182dad00c87f65cabf
+Link: https://github.com/torvalds/linux/commit/5df447aee076a1bfdbf944ed96b5b14cde9446f5
+Link: https://github.com/torvalds/linux/commit/677f8f8c4c5f6a402d84bbc6b528ddba6a1d8fc4
+Link: https://github.com/torvalds/linux/commit/7c543c5d12b281743d8ff7b30bb0c75c86c2f1c7
+Link: https://github.com/torvalds/linux/commit/90d0cfb577db15d59dd7d9549f1f368753575d39
+Link: https://github.com/torvalds/linux/commit/aaf99d89a72a798845ff5cb4167bc32f84e52439
+
+Skipped relocation
+Link: https://github.com/torvalds/linux/commit/dcad1105f164309e81a65c6b316dfaba3ec90ce7
+
+Vlad Banea <montrealtango@gmail.com> proposed per-chip vector maps,
+type 3 descriptors and RSS on the RTL8125B (RFC 2/5 to 5/5). Use the
+subsequent v2 TX descriptor recheck in place of RFC 1/5. It mitigated
+timeouts in the author's tests. Hardware ordering remains unconfirmed.
+
+Link: https://lore.kernel.org/netdev/20261111220114.3863505-1-montrealtango@gmail.com/
+Link: https://lore.kernel.org/netdev/20261129134257.2722047-1-montrealtango@gmail.com/
+
+---
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -29,6 +29,7 @@
+ #include <linux/prefetch.h>
+ #include <linux/ipv6.h>
+ #include <linux/unaligned.h>
++#include <linux/u64_stats_sync.h>
+ #include <net/ip6_checksum.h>
+ #include <net/netdev_queues.h>
+ 
+@@ -70,9 +71,23 @@
+ #define NUM_TX_DESC	256	/* Number of Tx descriptor registers */
+ #define NUM_RX_DESC	256	/* Number of Rx descriptor registers */
+ #define R8169_TX_RING_BYTES	(NUM_TX_DESC * sizeof(struct TxDesc))
+-#define R8169_RX_RING_BYTES	(NUM_RX_DESC * sizeof(struct RxDesc))
+ #define R8169_TX_STOP_THRS	(MAX_SKB_FRAGS + 1)
+ #define R8169_TX_START_THRS	(2 * R8169_TX_STOP_THRS)
++#define R8169_MAX_RX_QUEUES	8
++#define R8125B_MAX_RX_QUEUES	4
++#define R8169_DEFAULT_RX_QUEUES	1
++#define R8169_MAX_TX_QUEUES	1
++#define R8169_IRQ_DEFAULT	1
++#define RTL_RSS_KEY_SIZE	40
++#define RSS_CPU_NUM_MASK	GENMASK(18, 16)
++#define RSS_HASH_MASK		GENMASK(10, 8)
++#define RTL_MAX_INDIRECTION_TABLE_ENTRIES 128
++#define RXS_RSS_UDP		BIT(27)
++#define RXS_RSS_IPV4		BIT(28)
++#define RXS_RSS_IPV6		BIT(29)
++#define RXS_RSS_TCP		BIT(30)
++#define RXS_RSS_L3_TYPE_MASK	(RXS_RSS_IPV4 | RXS_RSS_IPV6)
++#define RXS_RSS_L4_TYPE_MASK	(RXS_RSS_TCP | RXS_RSS_UDP)
+ 
+ #define OCP_STD_PHY_BASE	0xa400
+ 
+@@ -410,9 +425,13 @@ enum rtl8125_registers {
+ 	TxPoll_8125		= 0x90,
+ 	LEDSEL3			= 0x96,
+ 	MAC0_BKP		= 0x19e0,
++	RDSAR_Q1_LOW		= 0x4000,
+ 	RSS_CTRL_8125		= 0x4500,
+ 	Q_NUM_CTRL_8125		= 0x4800,
+ 	EEE_TXIDLE_TIMER_8125	= 0x6048,
++	IMR_CLEAR_VEC_MAP_REG	= 0x0d00,
++	ISR_VEC_MAP_REG		= 0x0d04,
++	IMR_SET_VEC_MAP_REG	= 0x0d0c,
+ };
+ 
+ #define LEDSEL_MASK_8125	0x23f
+@@ -420,6 +439,26 @@ enum rtl8125_registers {
+ #define RX_VLAN_INNER_8125	BIT(22)
+ #define RX_VLAN_OUTER_8125	BIT(23)
+ #define RX_VLAN_8125		(RX_VLAN_INNER_8125 | RX_VLAN_OUTER_8125)
++#define RX_DESC_V3_8125		BIT(24)	/* type 3 (32-byte) RX descriptors */
++
++/* RX_DESC_TYPE_V3 status bits, opts1 unless noted */
++#define RX_FIRST_FRAG_V3	BIT(25)
++#define RX_LAST_FRAG_V3		BIT(24)
++#define RX_RES_V3		BIT(20)
++#define RX_RUNT_V3		BIT(19)
++#define RX_RWT_V3		BIT(18)
++#define RX_CRC_V3		BIT(17)
++#define RX_UDPT_V3		BIT(29)	/* opts2: UDP packet */
++#define RX_TCPT_V3		BIT(28)	/* opts2: TCP packet */
++#define RX_IPF_V3		BIT(26)	/* opts2: IP checksum failed */
++#define RX_UDPF_V3		BIT(25)	/* opts2: UDP checksum failed */
++#define RX_TCPF_V3		BIT(24)	/* opts2: TCP checksum failed */
++#define RXS_RSS_UDP_V3		BIT(9)	/* hdr_info */
++#define RXS_RSS_IPV4_V3		BIT(10)
++#define RXS_RSS_IPV6_V3		BIT(12)
++#define RXS_RSS_TCP_V3		BIT(13)
++#define RXS_RSS_L3_V3		(RXS_RSS_IPV4_V3 | RXS_RSS_IPV6_V3)
++#define RXS_RSS_L4_V3		(RXS_RSS_TCP_V3 | RXS_RSS_UDP_V3)
+ 
+ #define RX_FETCH_DFLT_8125	(8 << 27)
+ 
+@@ -443,6 +482,9 @@ enum rtl_register_content {
+ 	RxRUNT	= (1 << 20),
+ 	RxCRC	= (1 << 19),
+ 
++	RXRUNT_RSS	= (1 << 21),
++	RXCRC_RSS	= (1 << 20),
++
+ 	/* ChipCmdBits */
+ 	StopReq		= 0x80,
+ 	CmdReset	= 0x10,
+@@ -545,6 +587,20 @@ enum rtl_register_content {
+ 
+ 	/* magic enable v2 */
+ 	MagicPacket_v2	= (1 << 16),	/* Wake up when receives a Magic Packet */
++#define RTL_DESC_TYPE_CTRL		0xd8
++#define RSS_KEY_REG			0x4600
++#define RSS_INDIRECTION_TBL_REG		0x4700
++#define RSS_CTRL_TCP_IPV4_SUPP		BIT(0)
++#define RTL_DESC_TYPE_RSS		BIT(1)
++#define RSS_CTRL_IPV4_SUPP		BIT(1)
++#define RSS_CTRL_TCP_IPV6_SUPP		BIT(2)
++#define RSS_CTRL_IPV6_SUPP		BIT(3)
++#define RSS_CTRL_IPV6_EXT_SUPP		BIT(4)
++#define RSS_CTRL_TCP_IPV6_EXT_SUPP	BIT(5)
++#define RSS_CTRL_UDP_IPV4_SUPP		BIT(11)
++#define RSS_CTRL_UDP_IPV6_SUPP		BIT(12)
++#define	RX_RES_RSS			BIT(22)
++#define RTL_RX_Q_NUM_MASK		GENMASK(4, 2)
+ };
+ 
+ enum rtl_desc_bit {
+@@ -602,6 +658,11 @@ enum rtl_rx_desc_bit {
+ #define RxProtoIP	(PID1 | PID0)
+ #define RxProtoMask	RxProtoIP
+ 
++#define	RX_UDPT_DESC_RSS	BIT(19)
++#define	RX_TCPT_DESC_RSS	BIT(18)
++#define	RX_UDPF_DESC_RSS	BIT(16) /* UDP/IP checksum failed */
++#define	RX_TCPF_DESC_RSS	BIT(15) /* TCP/IP checksum failed */
++
+ 	IPFail		= (1 << 16), /* IP checksum failed */
+ 	UDPFail		= (1 << 15), /* UDP/IP checksum failed */
+ 	TCPFail		= (1 << 14), /* TCP/IP checksum failed */
+@@ -623,11 +684,42 @@ struct TxDesc {
+ };
+ 
+ struct RxDesc {
+-	__le32 opts1;
+-	__le32 opts2;
+-	__le64 addr;
++	union {
++		/* RX_DESC_TYPE_DEFAULT */
++		struct {
++			__le32 opts1;
++			__le32 opts2;
++			__le64 addr;
++		};
++
++		/* RX_DESC_TYPE_RSS */
++		struct {
++			union {
++				__le64 rss_addr;
++				struct {
++					__le32 rss_info;
++					__le32 rss_result;
++				} rss_dword;
++			};
++			__le32 rss_opts2;
++			__le32 rss_opts1;
++		};
++	};
+ };
+ 
++/* 32-byte RX descriptor of the RTL8125A/B family ("type 3") */
++struct RxDescV3 {
++	__le32 rsv1;
++	__le32 rsv2;
++	__le32 rss_result;
++	__le16 hdr_buf_len;
++	__le16 hdr_info;
++	struct RxDesc desc;
++};
++
++static_assert(sizeof(struct RxDesc) == 16);
++static_assert(sizeof(struct RxDescV3) == 32);
++
+ struct ring_info {
+ 	struct sk_buff	*skb;
+ 	u32		len;
+@@ -697,27 +789,84 @@ enum rtl_dash_type {
+ 	RTL_DASH_25_BP,
+ };
+ 
++enum rx_desc_type {
++	RX_DESC_TYPE_DEFAULT,
++	RX_DESC_TYPE_RSS,
++	RX_DESC_TYPE_V3,	/* 32-byte struct RxDescV3 */
++};
++
++struct rtl8169_rx_ring {
++	u32 cur_rx;
++	struct RxDesc *rx_desc_array;
++	dma_addr_t rx_buf_dma_addr[NUM_RX_DESC];
++	dma_addr_t rx_phy_addr;
++	struct page *rx_databuff[NUM_RX_DESC];
++
++	struct {
++		u64 rx_errors;
++		u64 rx_dropped;
++		u64 rx_length_errors;
++		u64 rx_crc_errors;
++		u64 multicast;
++		struct u64_stats_sync syncp;
++	} stats;
++};
++
++/* Vector-map MSI-X layout. RX queue N uses vector N; a source's bit in
++ * the vector-map IMR/ISR registers is its vector number.
++ */
++struct rtl_vec_map {
++	u8 tx;		/* TX completion */
++	u8 linkchg;	/* link change */
++	u8 min_nvecs;	/* vectors that must be allocated */
++	u8 max_nvecs;
++};
++
++static const struct rtl_vec_map rtl_vec_map_8125b = {
++	.tx		= 16,
++	.linkchg	= 21,
++	.min_nvecs	= 22,
++	.max_nvecs	= 32,
++};
++
++static const struct rtl_vec_map rtl_vec_map_8127 = {
++	.tx		= 8,
++	.linkchg	= 29,
++	.min_nvecs	= 30,
++	.max_nvecs	= 32,
++};
++
++struct rtl8169_rss_data {
++	u8 rss_key[RTL_RSS_KEY_SIZE];
++	u8 rss_indir_tbl[RTL_MAX_INDIRECTION_TABLE_ENTRIES];
++	unsigned int hw_supp_indir_tbl_entries;
++	u32 hash_types;		/* RSS_CTRL_*_SUPP bits to hash on */
++};
++
+ struct rtl8169_private {
+ 	void __iomem *mmio_addr;	/* memory map physical address */
+ 	struct pci_dev *pci_dev;
+ 	struct net_device *dev;
+ 	struct phy_device *phydev;
+-	struct napi_struct napi;
+ 	enum mac_version mac_version;
+ 	enum rtl_dash_type dash_type;
+-	u32 cur_rx; /* Index into the Rx descriptor buffer of next Rx pkt. */
+ 	u32 cur_tx; /* Index into the Tx descriptor buffer of next Rx pkt. */
+ 	u32 dirty_tx;
+ 	struct TxDesc *TxDescArray;	/* 256-aligned Tx descriptor ring */
+-	struct RxDesc *RxDescArray;	/* 256-aligned Rx descriptor ring */
+ 	dma_addr_t TxPhyAddr;
+-	dma_addr_t RxPhyAddr;
+-	struct page *Rx_databuff[NUM_RX_DESC];	/* Rx data buffers */
+ 	struct ring_info tx_skb[NUM_TX_DESC];	/* Tx data buffers */
++	struct napi_struct *rtl8169_napi;
++	struct rtl8169_rx_ring *rx_ring;
++	unsigned int num_rx_rings;
+ 	u16 cp_cmd;
+ 	u16 tx_lpi_timer;
+ 	u32 irq_mask;
+-	int irq;
++	unsigned int hw_supp_num_rx_queues;
++	struct rtl8169_rss_data *rss_data;
++	unsigned int irq_nvecs;
++	const struct rtl_vec_map *vec_map;	/* NULL: single vector only */
++	enum rx_desc_type init_rx_desc_type;
++	enum rx_desc_type rss_desc_type;	/* layout used with RSS on */
+ 	struct clk *clk;
+ 
+ 	struct {
+@@ -1499,6 +1648,12 @@ static bool rtl_dash_is_enabled(struct r
+ 	}
+ }
+ 
++static bool rtl_hw_support_rss(struct rtl8169_private *tp)
++{
++	return tp->mac_version == RTL_GIGA_MAC_VER_63 ||
++	       tp->mac_version == RTL_GIGA_MAC_VER_80;
++}
++
+ static enum rtl_dash_type rtl_get_dash_type(struct rtl8169_private *tp)
+ {
+ 	switch (tp->mac_version) {
+@@ -1561,26 +1716,38 @@ static u32 rtl_get_events(struct rtl8169
+ 
+ static void rtl_ack_events(struct rtl8169_private *tp, u32 bits)
+ {
+-	if (rtl_is_8125(tp))
+-		RTL_W32(tp, IntrStatus_8125, bits);
+-	else
++	if (rtl_is_8125(tp)) {
++		if (tp->irq_nvecs > 1)
++			RTL_W32(tp, ISR_VEC_MAP_REG, bits);
++		else
++			RTL_W32(tp, IntrStatus_8125, bits);
++	} else {
+ 		RTL_W16(tp, IntrStatus, bits);
++	}
+ }
+ 
+ static void rtl_irq_disable(struct rtl8169_private *tp)
+ {
+-	if (rtl_is_8125(tp))
+-		RTL_W32(tp, IntrMask_8125, 0);
+-	else
++	if (rtl_is_8125(tp)) {
++		if (tp->irq_nvecs > 1)
++			RTL_W32(tp, IMR_CLEAR_VEC_MAP_REG, 0xffffffff);
++		else
++			RTL_W32(tp, IntrMask_8125, 0);
++	} else {
+ 		RTL_W16(tp, IntrMask, 0);
++	}
+ }
+ 
+ static void rtl_irq_enable(struct rtl8169_private *tp)
+ {
+-	if (rtl_is_8125(tp))
+-		RTL_W32(tp, IntrMask_8125, tp->irq_mask);
+-	else
++	if (rtl_is_8125(tp)) {
++		if (tp->irq_nvecs > 1)
++			RTL_W32(tp, IMR_SET_VEC_MAP_REG, tp->irq_mask);
++		else
++			RTL_W32(tp, IntrMask_8125, tp->irq_mask);
++	} else {
+ 		RTL_W16(tp, IntrMask, tp->irq_mask);
++	}
+ }
+ 
+ static void rtl8169_irq_mask_and_ack(struct rtl8169_private *tp)
+@@ -1785,9 +1952,21 @@ static inline u32 rtl8169_tx_vlan_tag(st
+ 		TxVlanTag | swab16(skb_vlan_tag_get(skb)) : 0x00;
+ }
+ 
+-static void rtl8169_rx_vlan_tag(struct RxDesc *desc, struct sk_buff *skb)
+-{
+-	u32 opts2 = le32_to_cpu(desc->opts2);
++static void rtl8169_rx_vlan_tag(struct rtl8169_private *tp,
++				struct RxDesc *desc,
++				struct sk_buff *skb)
++{
++	u32 opts2;
++
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_RSS:
++	case RX_DESC_TYPE_V3:
++		opts2 = le32_to_cpu(desc->rss_opts2);
++		break;
++	default:
++		opts2 = le32_to_cpu(desc->opts2);
++		break;
++	}
+ 
+ 	if (opts2 & RxVlanTag)
+ 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), swab16(opts2 & 0xffff));
+@@ -2304,6 +2483,24 @@ static void rtl8169_get_eth_ctrl_stats(s
+ 		le32_to_cpu(tp->counters->rx_unknown_opcode);
+ }
+ 
++static void rtl8169_get_channels(struct net_device *dev,
++				 struct ethtool_channels *ch)
++{
++	struct rtl8169_private *tp = netdev_priv(dev);
++
++	if (tp->irq_nvecs > 1) {
++		ch->max_rx = tp->hw_supp_num_rx_queues;
++		ch->max_tx = 1;
++		ch->max_other = 1;
++		ch->rx_count = tp->num_rx_rings;
++		ch->tx_count = 1;
++		ch->other_count = 1;
++	} else {
++		ch->max_combined = 1;
++		ch->combined_count = 1;
++	}
++}
++
+ static const struct ethtool_ops rtl8169_ethtool_ops = {
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
+ 				     ETHTOOL_COALESCE_MAX_FRAMES,
+@@ -2322,6 +2519,7 @@ static const struct ethtool_ops rtl8169_
+ 	.nway_reset		= phy_ethtool_nway_reset,
+ 	.get_eee		= rtl8169_get_eee,
+ 	.set_eee		= rtl8169_set_eee,
++	.get_channels		= rtl8169_get_channels,
+ 	.get_link_ksettings	= phy_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= phy_ethtool_set_link_ksettings,
+ 	.get_ringparam		= rtl8169_get_ringparam,
+@@ -2507,7 +2705,9 @@ static void rtl_init_rxcfg(struct rtl816
+ 		break;
+ 	case RTL_GIGA_MAC_VER_63 ... RTL_GIGA_MAC_VER_LAST:
+ 		RTL_W32(tp, RxConfig, RX_FETCH_DFLT_8125 | RX_DMA_BURST |
+-			RX_PAUSE_SLOT_ON);
++			RX_PAUSE_SLOT_ON |
++			(tp->init_rx_desc_type == RX_DESC_TYPE_V3 ?
++			 RX_DESC_V3_8125 : 0));
+ 		break;
+ 	default:
+ 		RTL_W32(tp, RxConfig, RX128_INT_EN | RX_DMA_BURST);
+@@ -2515,9 +2715,49 @@ static void rtl_init_rxcfg(struct rtl816
+ 	}
+ }
+ 
++/* RX_DESC_TYPE_RSS and RX_DESC_TYPE_V3 share the address/opts2/opts1 order */
++static bool rtl8169_rx_desc_rss_layout(struct rtl8169_private *tp)
++{
++	return tp->init_rx_desc_type != RX_DESC_TYPE_DEFAULT;
++}
++
++static size_t rtl8169_rx_ring_bytes(struct rtl8169_private *tp)
++{
++	if (tp->init_rx_desc_type == RX_DESC_TYPE_V3)
++		return NUM_RX_DESC * sizeof(struct RxDescV3);
++
++	return NUM_RX_DESC * sizeof(struct RxDesc);
++}
++
++static struct RxDesc *rtl8169_rx_desc(struct rtl8169_private *tp,
++				      struct rtl8169_rx_ring *ring,
++				      unsigned int index)
++{
++	if (tp->init_rx_desc_type == RX_DESC_TYPE_V3)
++		return &((struct RxDescV3 *)ring->rx_desc_array)[index].desc;
++
++	return &ring->rx_desc_array[index];
++}
++
++static void rtl8169_rx_desc_init(struct rtl8169_private *tp)
++{
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
++
++		memset(ring->rx_desc_array, 0x0, rtl8169_rx_ring_bytes(tp));
++	}
++}
++
+ static void rtl8169_init_ring_indexes(struct rtl8169_private *tp)
+ {
+-	tp->dirty_tx = tp->cur_tx = tp->cur_rx = 0;
++	tp->dirty_tx = 0;
++	tp->cur_tx = 0;
++
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
++
++		ring->cur_rx = 0;
++	}
+ }
+ 
+ static void rtl_jumbo_config(struct rtl8169_private *tp)
+@@ -2576,6 +2816,52 @@ static void rtl_hw_reset(struct rtl8169_
+ 	rtl_loop_wait_low(tp, &rtl_chipcmd_cond, 100, 100);
+ }
+ 
++static void rtl8169_init_rss(struct rtl8169_private *tp)
++{
++	for (int i = 0; i < tp->rss_data->hw_supp_indir_tbl_entries; i++)
++		tp->rss_data->rss_indir_tbl[i] = ethtool_rxfh_indir_default(i, tp->num_rx_rings);
++
++	netdev_rss_key_fill(tp->rss_data->rss_key, RTL_RSS_KEY_SIZE);
++}
++
++static void rtl_setup_rx_params(struct rtl8169_private *tp)
++{
++	tp->num_rx_rings = 1;
++	switch (tp->mac_version) {
++	case RTL_GIGA_MAC_VER_63:
++		/* The UDP hash types do not spread UDP flows by port on the
++		 * RTL8125B, so hash TCP and IP only.
++		 */
++		tp->hw_supp_num_rx_queues = R8125B_MAX_RX_QUEUES;
++		tp->rss_data->hw_supp_indir_tbl_entries = RTL_MAX_INDIRECTION_TABLE_ENTRIES;
++		tp->rss_data->hash_types = RSS_CTRL_TCP_IPV4_SUPP |
++					   RSS_CTRL_IPV4_SUPP |
++					   RSS_CTRL_IPV6_SUPP |
++					   RSS_CTRL_IPV6_EXT_SUPP |
++					   RSS_CTRL_TCP_IPV6_SUPP |
++					   RSS_CTRL_TCP_IPV6_EXT_SUPP;
++		tp->rss_desc_type = RX_DESC_TYPE_V3;
++		break;
++	case RTL_GIGA_MAC_VER_80:
++		tp->hw_supp_num_rx_queues = R8169_MAX_RX_QUEUES;
++		tp->rss_data->hw_supp_indir_tbl_entries = RTL_MAX_INDIRECTION_TABLE_ENTRIES;
++		tp->rss_data->hash_types = RSS_CTRL_TCP_IPV4_SUPP |
++					   RSS_CTRL_IPV4_SUPP |
++					   RSS_CTRL_IPV6_SUPP |
++					   RSS_CTRL_IPV6_EXT_SUPP |
++					   RSS_CTRL_TCP_IPV6_SUPP |
++					   RSS_CTRL_TCP_IPV6_EXT_SUPP |
++					   RSS_CTRL_UDP_IPV4_SUPP |
++					   RSS_CTRL_UDP_IPV6_SUPP;
++		tp->rss_desc_type = RX_DESC_TYPE_RSS;
++		break;
++	default:
++		tp->hw_supp_num_rx_queues = R8169_DEFAULT_RX_QUEUES;
++		break;
++	}
++	tp->init_rx_desc_type = RX_DESC_TYPE_DEFAULT;
++}
++
+ static void rtl_request_firmware(struct rtl8169_private *tp)
+ {
+ 	struct rtl_fw *rtl_fw;
+@@ -2698,8 +2984,55 @@ static void rtl_set_rx_max_size(struct r
+ 	RTL_W16(tp, RxMaxSize, R8169_RX_BUF_SIZE + 1);
+ }
+ 
++static void rtl8169_store_rss_key(struct rtl8169_private *tp)
++{
++	u8 *rss_key = tp->rss_data->rss_key;
++	const u16 rss_key_reg = RSS_KEY_REG;
++
++	/* Write RSS key to HW */
++	for (int i = 0; i < RTL_RSS_KEY_SIZE; i += sizeof(u32))
++		RTL_W32(tp, rss_key_reg + i, get_unaligned_le32(rss_key + i));
++}
++
++static void rtl8169_store_reta(struct rtl8169_private *tp)
++{
++	u8 *indir_tbl = tp->rss_data->rss_indir_tbl;
++	unsigned int i;
++
++	/* Write redirection table to HW */
++	for (i = 0; i < tp->rss_data->hw_supp_indir_tbl_entries; i += 4) {
++		u32 reta = get_unaligned_le32(&indir_tbl[i]);
++
++		RTL_W32(tp, RSS_INDIRECTION_TBL_REG + i, reta);
++	}
++}
++
++static void rtl8169_set_rss_hash_opt(struct rtl8169_private *tp)
++{
++	u32 rss_ctrl;
++
++	rss_ctrl = FIELD_PREP(RSS_CPU_NUM_MASK, ilog2(tp->num_rx_rings));
++
++	/* Perform hash on these packet types */
++	rss_ctrl |= tp->rss_data->hash_types;
++
++	rss_ctrl |= FIELD_PREP(RSS_HASH_MASK,
++			       ilog2(tp->rss_data->hw_supp_indir_tbl_entries));
++
++	RTL_W32(tp, RSS_CTRL_8125, rss_ctrl);
++}
++
++static void rtl_set_rss_config(struct rtl8169_private *tp)
++{
++	rtl8169_set_rss_hash_opt(tp);
++	rtl8169_store_reta(tp);
++	rtl8169_store_rss_key(tp);
++}
++
+ static void rtl_set_rx_tx_desc_registers(struct rtl8169_private *tp)
+ {
++	struct rtl8169_rx_ring *ring = &tp->rx_ring[0];
++
+ 	/*
+ 	 * Magic spell: some iop3xx ARM board needs the TxDescAddrHigh
+ 	 * register to be written before TxDescAddrLow to work.
+@@ -2707,8 +3040,18 @@ static void rtl_set_rx_tx_desc_registers
+ 	 */
+ 	RTL_W32(tp, TxDescStartAddrHigh, ((u64) tp->TxPhyAddr) >> 32);
+ 	RTL_W32(tp, TxDescStartAddrLow, ((u64) tp->TxPhyAddr) & DMA_BIT_MASK(32));
+-	RTL_W32(tp, RxDescAddrHigh, ((u64) tp->RxPhyAddr) >> 32);
+-	RTL_W32(tp, RxDescAddrLow, ((u64) tp->RxPhyAddr) & DMA_BIT_MASK(32));
++	RTL_W32(tp, RxDescAddrHigh, ((u64)ring->rx_phy_addr) >> 32);
++	RTL_W32(tp, RxDescAddrLow,
++		((u64)ring->rx_phy_addr) & DMA_BIT_MASK(32));
++
++	for (int i = 1; i < tp->num_rx_rings; i++) {
++		unsigned int rdsar_reg = RDSAR_Q1_LOW + (i - 1) * 8;
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
++
++		RTL_W32(tp, rdsar_reg + 4, ((u64)ring->rx_phy_addr >> 32));
++		RTL_W32(tp, rdsar_reg,
++			((u64)ring->rx_phy_addr) & DMA_BIT_MASK(32));
++	}
+ }
+ 
+ static void rtl8169_set_magic_reg(struct rtl8169_private *tp)
+@@ -3679,6 +4022,27 @@ DECLARE_RTL_COND(rtl_mac_ocp_e00e_cond)
+ 	return r8168_mac_ocp_read(tp, 0xe00e) & BIT(13);
+ }
+ 
++static void rtl8125_set_rx_q_num(struct rtl8169_private *tp)
++{
++	u16 rx_q_num;
++	u16 q_ctrl;
++
++	rx_q_num = ilog2(tp->num_rx_rings);
++	q_ctrl = RTL_R16(tp, Q_NUM_CTRL_8125);
++	q_ctrl &= ~RTL_RX_Q_NUM_MASK;
++	q_ctrl |= FIELD_PREP(RTL_RX_Q_NUM_MASK, rx_q_num);
++	RTL_W16(tp, Q_NUM_CTRL_8125, q_ctrl);
++}
++
++static void rtl8169_hw_enable_vec_mapping(struct rtl8169_private *tp)
++{
++	u8 tmp;
++
++	tmp = RTL_R8(tp, INT_CFG0_8125);
++	tmp |= INT_CFG0_ENABLE_8125;
++	RTL_W8(tp, INT_CFG0_8125, tmp);
++}
++
+ static void rtl_hw_start_8125_common(struct rtl8169_private *tp)
+ {
+ 	rtl_pcie_state_l2l3_disable(tp);
+@@ -3687,6 +4051,9 @@ static void rtl_hw_start_8125_common(str
+ 	RTL_W32(tp, RSS_CTRL_8125, 0);
+ 	RTL_W16(tp, Q_NUM_CTRL_8125, 0);
+ 
++	if (tp->irq_nvecs > 1)
++		rtl8169_hw_enable_vec_mapping(tp);
++
+ 	/* disable UPS */
+ 	r8168_mac_ocp_modify(tp, 0xd40a, 0x0010, 0x0000);
+ 
+@@ -3706,6 +4073,14 @@ static void rtl_hw_start_8125_common(str
+ 	    tp->mac_version == RTL_GIGA_MAC_VER_80)
+ 		RTL_W8(tp, 0xD8, RTL_R8(tp, 0xD8) & ~0x02);
+ 
++	/* set queue num for rss and enable its rx descriptor type */
++	if (tp->num_rx_rings > 1) {
++		rtl8125_set_rx_q_num(tp);
++		if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
++			RTL_W8(tp, RTL_DESC_TYPE_CTRL,
++			       RTL_R8(tp, RTL_DESC_TYPE_CTRL) | RTL_DESC_TYPE_RSS);
++	}
++
+ 	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+ 		r8168_mac_ocp_modify(tp, 0xe614, 0x0f00, 0x0f00);
+ 	else if (tp->mac_version == RTL_GIGA_MAC_VER_70)
+@@ -3945,6 +4320,12 @@ static void rtl_hw_start(struct  rtl8169
+ 	rtl_hw_aspm_clkreq_enable(tp, true);
+ 	rtl_set_rx_max_size(tp);
+ 	rtl_set_rx_tx_desc_registers(tp);
++	if (rtl_is_8125(tp)) {
++		if (tp->num_rx_rings > 1)
++			rtl_set_rss_config(tp);
++		else
++			RTL_W32(tp, RSS_CTRL_8125, 0x00);
++	}
+ 	rtl_lock_config_regs(tp);
+ 
+ 	rtl_jumbo_config(tp);
+@@ -3952,6 +4333,9 @@ static void rtl_hw_start(struct  rtl8169
+ 	/* Initially a 10 us delay. Turned it into a PCI commit. - FR */
+ 	rtl_pci_commit(tp);
+ 
++	/* Select the 32-byte descriptor before the receiver is enabled */
++	if (tp->init_rx_desc_type == RX_DESC_TYPE_V3)
++		rtl_init_rxcfg(tp);
+ 	RTL_W8(tp, ChipCmd, CmdTxEnb | CmdRxEnb);
+ 	rtl_init_rxcfg(tp);
+ 	rtl_set_tx_config_registers(tp);
+@@ -3972,19 +4356,33 @@ static int rtl8169_change_mtu(struct net
+ 	return 0;
+ }
+ 
+-static void rtl8169_mark_to_asic(struct RxDesc *desc)
++static void rtl8169_mark_to_asic(struct rtl8169_private *tp, struct RxDesc *desc)
+ {
+-	u32 eor = le32_to_cpu(desc->opts1) & RingEnd;
++	u32 eor;
+ 
+-	desc->opts2 = 0;
+-	/* Force memory writes to complete before releasing descriptor */
+-	dma_wmb();
+-	WRITE_ONCE(desc->opts1, cpu_to_le32(DescOwn | eor | R8169_RX_BUF_SIZE));
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_RSS:
++	case RX_DESC_TYPE_V3:
++		eor = le32_to_cpu(desc->rss_opts1) & RingEnd;
++		desc->rss_opts2 = cpu_to_le32(0);
++		/* Force memory writes to complete before releasing descriptor */
++		dma_wmb();
++		WRITE_ONCE(desc->rss_opts1, cpu_to_le32(DescOwn | eor | R8169_RX_BUF_SIZE));
++		break;
++	default:
++		eor = le32_to_cpu(desc->opts1) & RingEnd;
++		desc->opts2 = cpu_to_le32(0);
++		/* Force memory writes to complete before releasing descriptor */
++		dma_wmb();
++		WRITE_ONCE(desc->opts1, cpu_to_le32(DescOwn | eor | R8169_RX_BUF_SIZE));
++		break;
++	}
+ }
+ 
+ static struct page *rtl8169_alloc_rx_data(struct rtl8169_private *tp,
+-					  struct RxDesc *desc)
++					  struct rtl8169_rx_ring *ring, unsigned int index)
+ {
++	struct RxDesc *desc = rtl8169_rx_desc(tp, ring, index);
+ 	struct device *d = tp_to_dev(tp);
+ 	int node = dev_to_node(d);
+ 	dma_addr_t mapping;
+@@ -4001,56 +4399,131 @@ static struct page *rtl8169_alloc_rx_dat
+ 		return NULL;
+ 	}
+ 
+-	desc->addr = cpu_to_le64(mapping);
+-	rtl8169_mark_to_asic(desc);
++	ring->rx_buf_dma_addr[index] = mapping;
++	if (rtl8169_rx_desc_rss_layout(tp))
++		desc->rss_addr = cpu_to_le64(mapping);
++	else
++		desc->addr = cpu_to_le64(mapping);
++	rtl8169_mark_to_asic(tp, desc);
+ 
+ 	return data;
+ }
+ 
+-static void rtl8169_rx_clear(struct rtl8169_private *tp)
++static void rtl8169_rx_clear(struct rtl8169_private *tp,
++			     struct rtl8169_rx_ring *ring)
+ {
++	struct RxDesc *desc;
+ 	int i;
+ 
+-	for (i = 0; i < NUM_RX_DESC && tp->Rx_databuff[i]; i++) {
++	for (i = 0; i < NUM_RX_DESC && ring->rx_databuff[i]; i++) {
+ 		dma_unmap_page(tp_to_dev(tp),
+-			       le64_to_cpu(tp->RxDescArray[i].addr),
++			       ring->rx_buf_dma_addr[i],
+ 			       R8169_RX_BUF_SIZE, DMA_FROM_DEVICE);
+-		__free_pages(tp->Rx_databuff[i], get_order(R8169_RX_BUF_SIZE));
+-		tp->Rx_databuff[i] = NULL;
+-		tp->RxDescArray[i].addr = 0;
+-		tp->RxDescArray[i].opts1 = 0;
++		__free_pages(ring->rx_databuff[i], get_order(R8169_RX_BUF_SIZE));
++		ring->rx_databuff[i] = NULL;
++		ring->rx_buf_dma_addr[i] = 0;
++		desc = rtl8169_rx_desc(tp, ring, i);
++		if (rtl8169_rx_desc_rss_layout(tp)) {
++			desc->rss_addr = 0;
++			desc->rss_opts1 = 0;
++		} else {
++			desc->addr = 0;
++			desc->opts1 = 0;
++		}
++	}
++}
++
++static void rtl8169_mark_as_last_descriptor(struct rtl8169_private *tp, struct RxDesc *desc)
++{
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_RSS:
++	case RX_DESC_TYPE_V3:
++		desc->rss_opts1 |= cpu_to_le32(RingEnd);
++		break;
++	default:
++		desc->opts1 |= cpu_to_le32(RingEnd);
++		break;
+ 	}
+ }
+ 
+-static int rtl8169_rx_fill(struct rtl8169_private *tp)
++static int rtl8169_rx_fill(struct rtl8169_private *tp, struct rtl8169_rx_ring *ring)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < NUM_RX_DESC; i++) {
+ 		struct page *data;
+ 
+-		data = rtl8169_alloc_rx_data(tp, tp->RxDescArray + i);
++		data = rtl8169_alloc_rx_data(tp, ring, i);
+ 		if (!data) {
+-			rtl8169_rx_clear(tp);
++			rtl8169_rx_clear(tp, ring);
+ 			return -ENOMEM;
+ 		}
+-		tp->Rx_databuff[i] = data;
++		ring->rx_databuff[i] = data;
+ 	}
+ 
+ 	/* mark as last descriptor in the ring */
+-	tp->RxDescArray[NUM_RX_DESC - 1].opts1 |= cpu_to_le32(RingEnd);
++	rtl8169_mark_as_last_descriptor(tp, rtl8169_rx_desc(tp, ring, NUM_RX_DESC - 1));
+ 
+ 	return 0;
+ }
+ 
++static int rtl8169_alloc_rx_desc(struct rtl8169_private *tp)
++{
++	struct pci_dev *pdev = tp->pci_dev;
++	struct rtl8169_rx_ring *ring;
++
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		ring = &tp->rx_ring[i];
++		ring->rx_desc_array = dma_alloc_coherent(&pdev->dev,
++							 rtl8169_rx_ring_bytes(tp),
++							 &ring->rx_phy_addr,
++							 GFP_KERNEL);
++		if (!ring->rx_desc_array)
++			return -ENOMEM;
++	}
++	return 0;
++}
++
++static void rtl8169_free_rx_desc(struct rtl8169_private *tp)
++{
++	struct pci_dev *pdev = tp->pci_dev;
++	struct rtl8169_rx_ring *ring;
++
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		ring = &tp->rx_ring[i];
++		if (ring->rx_desc_array) {
++			dma_free_coherent(&pdev->dev,
++					  rtl8169_rx_ring_bytes(tp),
++					  ring->rx_desc_array,
++					  ring->rx_phy_addr);
++			ring->rx_desc_array = NULL;
++		}
++	}
++}
++
+ static int rtl8169_init_ring(struct rtl8169_private *tp)
+ {
++	int i, ret;
++
+ 	rtl8169_init_ring_indexes(tp);
++	rtl8169_rx_desc_init(tp);
+ 
+ 	memset(tp->tx_skb, 0, sizeof(tp->tx_skb));
+-	memset(tp->Rx_databuff, 0, sizeof(tp->Rx_databuff));
+ 
+-	return rtl8169_rx_fill(tp);
++	for (i = 0; i < tp->num_rx_rings; i++) {
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
++
++		memset(ring->rx_databuff, 0, sizeof(ring->rx_databuff));
++		ret = rtl8169_rx_fill(tp, ring);
++		if (ret < 0)
++			goto err_clear;
++	}
++	return 0;
++
++err_clear:
++	while (--i >= 0)
++		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
++	return ret;
+ }
+ 
+ static void rtl8169_unmap_tx_skb(struct rtl8169_private *tp, unsigned int entry)
+@@ -4090,9 +4563,31 @@ static void rtl8169_tx_clear(struct rtl8
+ 	netdev_reset_queue(tp->dev);
+ }
+ 
++static void rtl8169_napi_disable(struct rtl8169_private *tp)
++{
++	if (tp->irq_nvecs > 1) {
++		for (int i = 0; i < tp->num_rx_rings; i++)
++			napi_disable(&tp->rtl8169_napi[i]);
++		napi_disable(&tp->rtl8169_napi[tp->vec_map->tx]);
++	} else {
++		napi_disable(&tp->rtl8169_napi[0]);
++	}
++}
++
++static void rtl8169_napi_enable(struct rtl8169_private *tp)
++{
++	if (tp->irq_nvecs > 1) {
++		for (int i = 0; i < tp->num_rx_rings; i++)
++			napi_enable(&tp->rtl8169_napi[i]);
++		napi_enable(&tp->rtl8169_napi[tp->vec_map->tx]);
++	} else {
++		napi_enable(&tp->rtl8169_napi[0]);
++	}
++}
++
+ static void rtl8169_cleanup(struct rtl8169_private *tp)
+ {
+-	napi_disable(&tp->napi);
++	rtl8169_napi_disable(tp);
+ 
+ 	/* Give a racing hard_start_xmit a few cycles to complete. */
+ 	synchronize_net();
+@@ -4127,18 +4622,31 @@ static void rtl8169_cleanup(struct rtl81
+ 	rtl8169_init_ring_indexes(tp);
+ }
+ 
+-static void rtl_reset_work(struct rtl8169_private *tp)
++static void rtl8169_rx_desc_reset(struct rtl8169_private *tp)
+ {
+-	int i;
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
+ 
++		for (int j = 0; j < NUM_RX_DESC; j++) {
++			struct RxDesc *desc = rtl8169_rx_desc(tp, ring, j);
++			dma_addr_t phy_addr = ring->rx_buf_dma_addr[j];
++
++			if (rtl8169_rx_desc_rss_layout(tp))
++				desc->rss_addr = cpu_to_le64(phy_addr);
++			rtl8169_mark_to_asic(tp, desc);
++		}
++	}
++}
++
++static void rtl_reset_work(struct rtl8169_private *tp)
++{
+ 	netif_stop_queue(tp->dev);
+ 
+ 	rtl8169_cleanup(tp);
+ 
+-	for (i = 0; i < NUM_RX_DESC; i++)
+-		rtl8169_mark_to_asic(tp->RxDescArray + i);
++	rtl8169_rx_desc_reset(tp);
+ 
+-	napi_enable(&tp->napi);
++	rtl8169_napi_enable(tp);
+ 	rtl_hw_start(tp);
+ }
+ 
+@@ -4534,6 +5042,7 @@ static void rtl_tx(struct net_device *de
+ 		   int budget)
+ {
+ 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
++	bool recheck = tp->irq_nvecs > 1;
+ 	struct sk_buff *skb;
+ 
+ 	dirty_tx = tp->dirty_tx;
+@@ -4543,8 +5052,18 @@ static void rtl_tx(struct net_device *de
+ 		u32 status;
+ 
+ 		status = le32_to_cpu(READ_ONCE(tp->TxDescArray[entry].opts1));
+-		if (status & DescOwn)
+-			break;
++		if (status & DescOwn) {
++			/* The vector-map TX interrupt can arrive before the
++			 * descriptor write-back is visible. Reading the
++			 * interrupt status register makes it visible, as in
++			 * the legacy handler; look once more.
++			 */
++			if (!recheck)
++				break;
++			recheck = false;
++			RTL_R32(tp, ISR_VEC_MAP_REG);
++			continue;
++		}
+ 
+ 		skb = tp->tx_skb[entry].skb;
+ 		rtl8169_unmap_tx_skb(tp, entry);
+@@ -4577,35 +5096,162 @@ static void rtl_tx(struct net_device *de
+ 	}
+ }
+ 
+-static inline int rtl8169_fragmented_frame(u32 status)
++static inline int rtl8169_fragmented_frame(struct rtl8169_private *tp,
++					   u32 status)
+ {
+-	return (status & (FirstFrag | LastFrag)) != (FirstFrag | LastFrag);
++	u32 frags = tp->init_rx_desc_type == RX_DESC_TYPE_V3 ?
++		    RX_FIRST_FRAG_V3 | RX_LAST_FRAG_V3 : FirstFrag | LastFrag;
++
++	return (status & frags) != frags;
+ }
+ 
+-static inline void rtl8169_rx_csum(struct sk_buff *skb, u32 opts1)
++static void rtl8169_rx_hash(struct rtl8169_private *tp,
++			    struct RxDesc *desc,
++			    struct sk_buff *skb)
+ {
+-	u32 status = opts1 & (RxProtoMask | RxCSFailMask);
++	u32 rss_header_info;
++	u32 hash_val;
++
++	if (!(tp->dev->features & NETIF_F_RXHASH))
++		return;
++
++	if (tp->init_rx_desc_type == RX_DESC_TYPE_V3) {
++		const struct RxDescV3 *v3 = container_of(desc, struct RxDescV3,
++							 desc);
++
++		rss_header_info = le16_to_cpu(v3->hdr_info);
++		if (!(rss_header_info & RXS_RSS_L3_V3))
++			return;
++
++		skb_set_hash(skb, le32_to_cpu(v3->rss_result),
++			     (rss_header_info & RXS_RSS_L4_V3) ?
++			     PKT_HASH_TYPE_L4 : PKT_HASH_TYPE_L3);
++		return;
++	}
+ 
+-	if (status == RxProtoTCP || status == RxProtoUDP)
++	rss_header_info = le32_to_cpu(desc->rss_dword.rss_info);
++
++	if (!(rss_header_info & RXS_RSS_L3_TYPE_MASK))
++		return;
++
++	hash_val = le32_to_cpu(desc->rss_dword.rss_result);
++
++	skb_set_hash(skb, hash_val,
++		     (RXS_RSS_L4_TYPE_MASK & rss_header_info) ?
++		     PKT_HASH_TYPE_L4 : PKT_HASH_TYPE_L3);
++}
++
++static void rtl8169_rx_csum(struct rtl8169_private *tp,
++			    struct sk_buff *skb,
++			    struct RxDesc *desc,
++			    u32 opts1)
++{
++	bool csum_ok = false;
++	u32 opts2;
++
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_V3:
++		/* The chip also sets the failure flag of the other
++		 * protocol (a TCP frame carries UDPF); check only the
++		 * matching one.
++		 */
++		opts2 = le32_to_cpu(desc->rss_opts2);
++		if (((opts2 & RX_TCPT_V3) && !(opts2 & (RX_TCPF_V3 | RX_IPF_V3))) ||
++		    ((opts2 & RX_UDPT_V3) && !(opts2 & (RX_UDPF_V3 | RX_IPF_V3))))
++			csum_ok = true;
++		break;
++	case RX_DESC_TYPE_RSS:
++		if (((opts1 & RX_TCPT_DESC_RSS) && !(opts1 & RX_TCPF_DESC_RSS)) ||
++		    ((opts1 & RX_UDPT_DESC_RSS) && !(opts1 & RX_UDPF_DESC_RSS)))
++			csum_ok = true;
++		break;
++	default: {
++		u32 status = opts1 & (RxProtoMask | RxCSFailMask);
++
++		if (status == RxProtoTCP || status == RxProtoUDP)
++			csum_ok = true;
++		break;
++	}
++	}
++
++	if (csum_ok)
+ 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	else
+ 		skb_checksum_none_assert(skb);
+ }
+ 
+-static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp, int budget)
++static __le32 rtl8169_rx_desc_opts1(struct rtl8169_private *tp, struct RxDesc *desc)
++{
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_RSS:
++	case RX_DESC_TYPE_V3:
++		return READ_ONCE(desc->rss_opts1);
++	default:
++		return READ_ONCE(desc->opts1);
++	}
++}
++
++static bool rtl8169_check_rx_desc_error(struct rtl8169_rx_ring *ring,
++					struct rtl8169_private *tp,
++					u32 status)
++{
++	switch (tp->init_rx_desc_type) {
++	case RX_DESC_TYPE_V3:
++		if (unlikely(status & RX_RES_V3)) {
++			u64_stats_update_begin(&ring->stats.syncp);
++			if (status & (RX_RWT_V3 | RX_RUNT_V3))
++				ring->stats.rx_length_errors++;
++			if (status & RX_CRC_V3)
++				ring->stats.rx_crc_errors++;
++			u64_stats_update_end(&ring->stats.syncp);
++			return true;
++		}
++		break;
++	case RX_DESC_TYPE_RSS:
++		if (unlikely(status & RX_RES_RSS)) {
++			u64_stats_update_begin(&ring->stats.syncp);
++
++			/* Note: The RTL8127 RSS descriptor layout does not have
++			 * an RxRWT (Receive Watchdog Timer / over-length) bit.
++			 */
++			if (status & RXRUNT_RSS)
++				ring->stats.rx_length_errors++;
++			if (status & RXCRC_RSS)
++				ring->stats.rx_crc_errors++;
++			u64_stats_update_end(&ring->stats.syncp);
++			return true;
++		}
++		break;
++	default:
++		if (unlikely(status & RxRES)) {
++			u64_stats_update_begin(&ring->stats.syncp);
++			if (status & (RxRWT | RxRUNT))
++				ring->stats.rx_length_errors++;
++			if (status & RxCRC)
++				ring->stats.rx_crc_errors++;
++			u64_stats_update_end(&ring->stats.syncp);
++			return true;
++		}
++	}
++	return false;
++}
++
++static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
++		  struct rtl8169_rx_ring *ring, int budget,
++		  struct napi_struct *napi)
+ {
+ 	struct device *d = tp_to_dev(tp);
+ 	int count;
+ 
+-	for (count = 0; count < budget; count++, tp->cur_rx++) {
+-		unsigned int pkt_size, entry = tp->cur_rx % NUM_RX_DESC;
+-		struct RxDesc *desc = tp->RxDescArray + entry;
++	for (count = 0; count < budget; count++, ring->cur_rx++) {
++		unsigned int pkt_size, entry = ring->cur_rx % NUM_RX_DESC;
++		struct RxDesc *desc = rtl8169_rx_desc(tp, ring, entry);
+ 		struct sk_buff *skb;
+ 		const void *rx_buf;
+ 		dma_addr_t addr;
+ 		u32 status;
+ 
+-		status = le32_to_cpu(READ_ONCE(desc->opts1));
++		status = le32_to_cpu(rtl8169_rx_desc_opts1(tp, desc));
+ 		if (status & DescOwn)
+ 			break;
+ 
+@@ -4615,43 +5261,59 @@ static int rtl_rx(struct net_device *dev
+ 		 */
+ 		dma_rmb();
+ 
+-		if (unlikely(status & RxRES)) {
++		if (rtl8169_check_rx_desc_error(ring, tp, status)) {
+ 			if (net_ratelimit())
+ 				netdev_warn(dev, "Rx ERROR. status = %08x\n",
+ 					    status);
+-			dev->stats.rx_errors++;
+-			if (status & (RxRWT | RxRUNT))
+-				dev->stats.rx_length_errors++;
+-			if (status & RxCRC)
+-				dev->stats.rx_crc_errors++;
++			u64_stats_update_begin(&ring->stats.syncp);
++			ring->stats.rx_errors++;
++			u64_stats_update_end(&ring->stats.syncp);
+ 
+ 			if (!(dev->features & NETIF_F_RXALL))
+ 				goto release_descriptor;
+-			else if (status & RxRWT || !(status & (RxRUNT | RxCRC)))
+-				goto release_descriptor;
++
++			if (tp->init_rx_desc_type == RX_DESC_TYPE_DEFAULT) {
++				if (status & RxRWT || !(status & (RxRUNT | RxCRC)))
++					goto release_descriptor;
++			} else if (tp->init_rx_desc_type == RX_DESC_TYPE_V3) {
++				if (status & RX_RWT_V3 ||
++				    !(status & (RX_RUNT_V3 | RX_CRC_V3)))
++					goto release_descriptor;
++			} else {
++				if (!(status & (RXRUNT_RSS | RXCRC_RSS)))
++					goto release_descriptor;
++			}
+ 		}
+ 
+ 		pkt_size = status & GENMASK(13, 0);
++
++		if (unlikely(pkt_size < ETH_HLEN + ETH_FCS_LEN))
++			goto release_descriptor;
++
+ 		if (likely(!(dev->features & NETIF_F_RXFCS)))
+ 			pkt_size -= ETH_FCS_LEN;
+ 
+ 		/* The driver does not support incoming fragmented frames.
+ 		 * They are seen as a symptom of over-mtu sized frames.
+ 		 */
+-		if (unlikely(rtl8169_fragmented_frame(status))) {
+-			dev->stats.rx_dropped++;
+-			dev->stats.rx_length_errors++;
++		if (unlikely(rtl8169_fragmented_frame(tp, status))) {
++			u64_stats_update_begin(&ring->stats.syncp);
++			ring->stats.rx_dropped++;
++			ring->stats.rx_length_errors++;
++			u64_stats_update_end(&ring->stats.syncp);
+ 			goto release_descriptor;
+ 		}
+ 
+-		skb = napi_alloc_skb(&tp->napi, pkt_size);
++		skb = napi_alloc_skb(napi, pkt_size);
+ 		if (unlikely(!skb)) {
+-			dev->stats.rx_dropped++;
++			u64_stats_update_begin(&ring->stats.syncp);
++			ring->stats.rx_dropped++;
++			u64_stats_update_end(&ring->stats.syncp);
+ 			goto release_descriptor;
+ 		}
+ 
+-		addr = le64_to_cpu(desc->addr);
+-		rx_buf = page_address(tp->Rx_databuff[entry]);
++		addr = ring->rx_buf_dma_addr[entry];
++		rx_buf = page_address(ring->rx_databuff[entry]);
+ 
+ 		dma_sync_single_for_cpu(d, addr, pkt_size, DMA_FROM_DEVICE);
+ 		prefetch(rx_buf);
+@@ -4660,19 +5322,28 @@ static int rtl_rx(struct net_device *dev
+ 		skb->len = pkt_size;
+ 		dma_sync_single_for_device(d, addr, pkt_size, DMA_FROM_DEVICE);
+ 
+-		rtl8169_rx_csum(skb, status);
++		if (tp->num_rx_rings > 1) {
++			rtl8169_rx_hash(tp, desc, skb);
++			skb_record_rx_queue(skb, ring - tp->rx_ring);
++		}
++		rtl8169_rx_csum(tp, skb, desc, status);
+ 		skb->protocol = eth_type_trans(skb, dev);
+ 
+-		rtl8169_rx_vlan_tag(desc, skb);
++		rtl8169_rx_vlan_tag(tp, desc, skb);
+ 
+-		if (skb->pkt_type == PACKET_MULTICAST)
+-			dev->stats.multicast++;
++		if (skb->pkt_type == PACKET_MULTICAST) {
++			u64_stats_update_begin(&ring->stats.syncp);
++			ring->stats.multicast++;
++			u64_stats_update_end(&ring->stats.syncp);
++		}
+ 
+-		napi_gro_receive(&tp->napi, skb);
++		napi_gro_receive(napi, skb);
+ 
+ 		dev_sw_netstats_rx_add(dev, pkt_size);
+ release_descriptor:
+-		rtl8169_mark_to_asic(desc);
++		if (rtl8169_rx_desc_rss_layout(tp))
++			desc->rss_addr = cpu_to_le64(ring->rx_buf_dma_addr[entry]);
++		rtl8169_mark_to_asic(tp, desc);
+ 	}
+ 
+ 	return count;
+@@ -4680,8 +5351,12 @@ release_descriptor:
+ 
+ static irqreturn_t rtl8169_interrupt(int irq, void *dev_instance)
+ {
+-	struct rtl8169_private *tp = dev_instance;
+-	u32 status = rtl_get_events(tp);
++	struct napi_struct *napi = dev_instance;
++	struct rtl8169_private *tp;
++	u32 status;
++
++	tp = netdev_priv(napi->dev);
++	status = rtl_get_events(tp);
+ 
+ 	if ((status & 0xffff) == 0xffff || !(status & tp->irq_mask))
+ 		return IRQ_NONE;
+@@ -4697,13 +5372,124 @@ static irqreturn_t rtl8169_interrupt(int
+ 		phy_mac_interrupt(tp->phydev);
+ 
+ 	rtl_irq_disable(tp);
+-	napi_schedule(&tp->napi);
++	napi_schedule(napi);
+ out:
+ 	rtl_ack_events(tp, status);
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++static void rtl8169_free_one_irq(struct rtl8169_private *tp, int i)
++{
++	struct pci_dev *pdev = tp->pci_dev;
++	struct napi_struct *napi;
++	int irq;
++
++	irq = pci_irq_vector(pdev, i);
++	napi = &tp->rtl8169_napi[i];
++
++	if (tp->irq_nvecs > 1) {
++		if (i < tp->num_rx_rings || i == tp->vec_map->tx)
++			free_irq(irq, napi);
++		else if (i == tp->vec_map->linkchg)
++			free_irq(irq, tp);
++	} else {
++		free_irq(irq, napi);
++	}
++}
++
++static void rtl8169_free_irq(struct rtl8169_private *tp)
++{
++	int i;
++
++	for (i = 0; i < tp->irq_nvecs; i++)
++		rtl8169_free_one_irq(tp, i);
++}
++
++static void rtl8169_disable_hw_interrupt_msix(struct rtl8169_private *tp,
++					      int message_id)
++{
++	RTL_W32(tp, IMR_CLEAR_VEC_MAP_REG, BIT(message_id));
++}
++
++static void rtl8169_clear_hw_isr(struct rtl8169_private *tp, int message_id)
++{
++	RTL_W32(tp, ISR_VEC_MAP_REG, BIT(message_id));
++}
++
++static void rtl8169_enable_hw_interrupt_msix(struct rtl8169_private *tp,
++					     int message_id)
++{
++	RTL_W32(tp, IMR_SET_VEC_MAP_REG, BIT(message_id));
++}
++
++static irqreturn_t rtl8169_interrupt_msix(int irq, void *dev_instance)
++{
++	struct napi_struct *napi = dev_instance;
++	struct net_device *dev = napi->dev;
++	struct rtl8169_private *tp;
++	int message_id;
++
++	tp = netdev_priv(dev);
++	message_id = napi - tp->rtl8169_napi;
++
++	rtl8169_disable_hw_interrupt_msix(tp, message_id);
++	rtl8169_clear_hw_isr(tp, message_id);
++
++	napi_schedule(napi);
++
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t rtl8169_interrupt_other(int irq, void *dev_instance)
++{
++	struct rtl8169_private *tp = dev_instance;
++
++	rtl8169_clear_hw_isr(tp, tp->vec_map->linkchg);
++	if (tp->phydev)
++		phy_mac_interrupt(tp->phydev);
++	return IRQ_HANDLED;
++}
++
++static int rtl8169_request_irq(struct rtl8169_private *tp)
++{
++	struct pci_dev *pdev = tp->pci_dev;
++	struct net_device *dev = tp->dev;
++	struct napi_struct *napi;
++	unsigned long irqflags;
++	int i, rc, irq;
++
++	irqflags = pci_dev_msi_enabled(pdev) ? IRQF_NO_THREAD : IRQF_SHARED;
++
++	for (i = 0; i < tp->irq_nvecs; i++) {
++		napi = &tp->rtl8169_napi[i];
++		irq = pci_irq_vector(pdev, i);
++
++		if (tp->irq_nvecs > 1) {
++			/* RX queue N on vector N, TX and link at vec_map */
++			if (i < tp->num_rx_rings || i == tp->vec_map->tx)
++				rc = request_irq(irq, rtl8169_interrupt_msix,
++						 irqflags, dev->name, napi);
++			else if (i == tp->vec_map->linkchg)
++				rc = request_irq(irq, rtl8169_interrupt_other,
++						 irqflags, dev->name, tp);
++			else
++				continue;
++		} else {
++			rc = request_irq(irq, rtl8169_interrupt,
++					 irqflags, dev->name, napi);
++		}
++		if (rc)
++			goto free_irq;
++	}
++	return 0;
++
++free_irq:
++	while (--i >= 0)
++		rtl8169_free_one_irq(tp, i);
++	return rc;
++}
++
+ static void rtl_task(struct work_struct *work)
+ {
+ 	struct rtl8169_private *tp =
+@@ -4738,13 +5524,14 @@ reset:
+ 
+ static int rtl8169_poll(struct napi_struct *napi, int budget)
+ {
+-	struct rtl8169_private *tp = container_of(napi, struct rtl8169_private, napi);
+-	struct net_device *dev = tp->dev;
+-	int work_done;
++	struct rtl8169_private *tp = netdev_priv(napi->dev);
++	struct net_device *dev = napi->dev;
++	int work_done = 0;
+ 
+ 	rtl_tx(dev, tp, budget);
+ 
+-	work_done = rtl_rx(dev, tp, budget);
++	/* rtl8169_poll() is used only when there is a single RX ring. */
++	work_done = rtl_rx(dev, tp, &tp->rx_ring[0], budget, napi);
+ 
+ 	if (work_done < budget && napi_complete_done(napi, work_done))
+ 		rtl_irq_enable(tp);
+@@ -4819,7 +5606,7 @@ static void rtl8169_up(struct rtl8169_pr
+ 	phy_init_hw(tp->phydev);
+ 	phy_resume(tp->phydev);
+ 	rtl8169_init_phy(tp);
+-	napi_enable(&tp->napi);
++	rtl8169_napi_enable(tp);
+ 	enable_work(&tp->wk.work);
+ 	rtl_reset_work(tp);
+ 
+@@ -4835,18 +5622,17 @@ static int rtl8169_close(struct net_devi
+ 
+ 	netif_stop_queue(dev);
+ 	rtl8169_down(tp);
+-	rtl8169_rx_clear(tp);
++	for (int i = 0; i < tp->num_rx_rings; i++)
++		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
+ 
+-	free_irq(tp->irq, tp);
++	rtl8169_free_irq(tp);
+ 
+ 	phy_disconnect(tp->phydev);
+ 
+-	dma_free_coherent(&pdev->dev, R8169_RX_RING_BYTES, tp->RxDescArray,
+-			  tp->RxPhyAddr);
+ 	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
+ 			  tp->TxPhyAddr);
+ 	tp->TxDescArray = NULL;
+-	tp->RxDescArray = NULL;
++	rtl8169_free_rx_desc(tp);
+ 
+ 	pm_runtime_put_sync(&pdev->dev);
+ 
+@@ -4858,7 +5644,13 @@ static void rtl8169_netpoll(struct net_d
+ {
+ 	struct rtl8169_private *tp = netdev_priv(dev);
+ 
+-	rtl8169_interrupt(tp->irq, tp);
++	if (tp->irq_nvecs > 1) {
++		for (int i = 0; i < tp->num_rx_rings; i++)
++			rtl8169_interrupt_msix(0, &tp->rtl8169_napi[i]);
++		rtl8169_interrupt_msix(0, &tp->rtl8169_napi[tp->vec_map->tx]);
++	} else {
++		rtl8169_interrupt(0, &tp->rtl8169_napi[0]);
++	}
+ }
+ #endif
+ 
+@@ -4866,7 +5658,6 @@ static int rtl_open(struct net_device *d
+ {
+ 	struct rtl8169_private *tp = netdev_priv(dev);
+ 	struct pci_dev *pdev = tp->pci_dev;
+-	unsigned long irqflags;
+ 	int retval = -ENOMEM;
+ 
+ 	pm_runtime_get_sync(&pdev->dev);
+@@ -4880,10 +5671,8 @@ static int rtl_open(struct net_device *d
+ 	if (!tp->TxDescArray)
+ 		goto out;
+ 
+-	tp->RxDescArray = dma_alloc_coherent(&pdev->dev, R8169_RX_RING_BYTES,
+-					     &tp->RxPhyAddr, GFP_KERNEL);
+-	if (!tp->RxDescArray)
+-		goto err_free_tx_0;
++	if (rtl8169_alloc_rx_desc(tp) < 0)
++		goto err_free_rx_1;
+ 
+ 	retval = rtl8169_init_ring(tp);
+ 	if (retval < 0)
+@@ -4891,8 +5680,7 @@ static int rtl_open(struct net_device *d
+ 
+ 	rtl_request_firmware(tp);
+ 
+-	irqflags = pci_dev_msi_enabled(pdev) ? IRQF_NO_THREAD : IRQF_SHARED;
+-	retval = request_irq(tp->irq, rtl8169_interrupt, irqflags, dev->name, tp);
++	retval = rtl8169_request_irq(tp);
+ 	if (retval < 0)
+ 		goto err_release_fw_2;
+ 
+@@ -4909,15 +5697,13 @@ out:
+ 	return retval;
+ 
+ err_free_irq:
+-	free_irq(tp->irq, tp);
++	rtl8169_free_irq(tp);
+ err_release_fw_2:
+ 	rtl_release_firmware(tp);
+-	rtl8169_rx_clear(tp);
++	for (int i = 0; i < tp->num_rx_rings; i++)
++		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
+ err_free_rx_1:
+-	dma_free_coherent(&pdev->dev, R8169_RX_RING_BYTES, tp->RxDescArray,
+-			  tp->RxPhyAddr);
+-	tp->RxDescArray = NULL;
+-err_free_tx_0:
++	rtl8169_free_rx_desc(tp);
+ 	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
+ 			  tp->TxPhyAddr);
+ 	tp->TxDescArray = NULL;
+@@ -4936,6 +5722,27 @@ rtl8169_get_stats64(struct net_device *d
+ 	netdev_stats_to_stats64(stats, &dev->stats);
+ 	dev_fetch_sw_netstats(stats, dev->tstats);
+ 
++	for (int i = 0; i < tp->num_rx_rings; i++) {
++		u64 errors, dropped, length_errors, crc_errors, multicast;
++		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
++		unsigned int start;
++
++		do {
++			start = u64_stats_fetch_begin(&ring->stats.syncp);
++			errors = ring->stats.rx_errors;
++			dropped = ring->stats.rx_dropped;
++			length_errors = ring->stats.rx_length_errors;
++			crc_errors = ring->stats.rx_crc_errors;
++			multicast = ring->stats.multicast;
++		} while (u64_stats_fetch_retry(&ring->stats.syncp, start));
++
++		stats->rx_errors += errors;
++		stats->rx_dropped += dropped;
++		stats->rx_length_errors += length_errors;
++		stats->rx_crc_errors += crc_errors;
++		stats->multicast += multicast;
++	}
++
+ 	/*
+ 	 * Fetch additional counter values missing in stats collected by driver
+ 	 * from tally counters.
+@@ -5061,6 +5868,19 @@ static void rtl_shutdown(struct pci_dev
+ 		pci_prepare_to_sleep(pdev);
+ }
+ 
++static void r8169_free_napi(struct rtl8169_private *tp)
++{
++	if (tp->irq_nvecs > 1) {
++		for (int i = 0; i < tp->num_rx_rings; i++)
++			netif_napi_del(&tp->rtl8169_napi[i]);
++		netif_napi_del(&tp->rtl8169_napi[tp->vec_map->tx]);
++	} else {
++		netif_napi_del(&tp->rtl8169_napi[0]);
++	}
++
++	kfree(tp->rtl8169_napi);
++}
++
+ static void rtl_remove_one(struct pci_dev *pdev)
+ {
+ 	struct rtl8169_private *tp = pci_get_drvdata(pdev);
+@@ -5074,6 +5894,8 @@ static void rtl_remove_one(struct pci_de
+ 		r8169_remove_leds(tp->leds);
+ 
+ 	unregister_netdev(tp->dev);
++	r8169_free_napi(tp);
++	kfree(tp->rx_ring);
+ 
+ 	if (tp->dash_type != RTL_DASH_NONE)
+ 		rtl8168_driver_stop(tp);
+@@ -5106,15 +5928,59 @@ static const struct net_device_ops rtl_n
+ 
+ static void rtl_set_irq_mask(struct rtl8169_private *tp)
+ {
+-	tp->irq_mask = RxOK | RxErr | TxOK | TxErr | LinkChg;
++	if (tp->irq_nvecs > 1) {
++		tp->irq_mask = BIT(tp->vec_map->linkchg) | BIT(tp->vec_map->tx);
++		for (int i = 0; i < tp->num_rx_rings; i++)
++			tp->irq_mask |= BIT(i);
++	} else {
++		tp->irq_mask = RxOK | RxErr | TxOK | TxErr | LinkChg;
+ 
+-	if (tp->mac_version <= RTL_GIGA_MAC_VER_06)
+-		tp->irq_mask |= SYSErr | RxFIFOOver;
++		if (tp->mac_version <= RTL_GIGA_MAC_VER_06)
++			tp->irq_mask |= SYSErr | RxFIFOOver;
++	}
++}
++
++static const struct rtl_vec_map *rtl_get_vec_map(struct rtl8169_private *tp)
++{
++	switch (tp->mac_version) {
++	case RTL_GIGA_MAC_VER_63:
++		return &rtl_vec_map_8125b;
++	case RTL_GIGA_MAC_VER_80:
++		return &rtl_vec_map_8127;
++	default:
++		return NULL;
++	}
++}
++
++static int get_max_irq_nvecs(struct rtl8169_private *tp)
++{
++	return tp->vec_map ? tp->vec_map->max_nvecs : R8169_IRQ_DEFAULT;
++}
++
++static int get_min_irq_nvecs(struct rtl8169_private *tp)
++{
++	return tp->vec_map ? tp->vec_map->min_nvecs : R8169_IRQ_DEFAULT;
++}
++
++static void rtl8169_set_rx_ring_num(struct rtl8169_private *tp)
++{
++	if (tp->irq_nvecs >= get_min_irq_nvecs(tp)) {
++		unsigned int rss_queue_num = netif_get_num_default_rss_queues();
++
++		tp->num_rx_rings = rounddown_pow_of_two(min(rss_queue_num,
++							    tp->hw_supp_num_rx_queues));
++		if (tp->num_rx_rings >= 2)
++			tp->init_rx_desc_type = tp->rss_desc_type;
++	}
+ }
+ 
+ static int rtl_alloc_irq(struct rtl8169_private *tp)
+ {
++	struct pci_dev *pdev = tp->pci_dev;
+ 	unsigned int flags;
++	int nvecs, min_nvecs;
++
++	min_nvecs = get_min_irq_nvecs(tp);
+ 
+ 	switch (tp->mac_version) {
+ 	case RTL_GIGA_MAC_VER_02 ... RTL_GIGA_MAC_VER_06:
+@@ -5130,7 +5996,21 @@ static int rtl_alloc_irq(struct rtl8169_
+ 		break;
+ 	}
+ 
+-	return pci_alloc_irq_vectors(tp->pci_dev, 1, 1, flags);
++	nvecs = pci_alloc_irq_vectors(pdev, min_nvecs,
++				      get_max_irq_nvecs(tp), flags);
++
++	if (nvecs < 0 && min_nvecs > 1) {
++		dev_info(&pdev->dev, "Failed to allocate %d MSI-X vectors.\n",
++			 min_nvecs);
++		nvecs = pci_alloc_irq_vectors(pdev, 1, 1, flags);
++	}
++
++	if (nvecs < 0)
++		return nvecs;
++
++	tp->irq_nvecs = nvecs;
++
++	return 0;
+ }
+ 
+ static void rtl_read_mac_address(struct rtl8169_private *tp,
+@@ -5385,6 +6265,70 @@ static bool rtl_aspm_is_safe(struct rtl8
+ 	return false;
+ }
+ 
++static int rtl8169_poll_msix_rx(struct napi_struct *napi, int budget)
++{
++	struct net_device *dev = napi->dev;
++	struct rtl8169_private *tp;
++	int work_done = 0;
++	int message_id;
++
++	tp = netdev_priv(dev);
++	message_id = napi - tp->rtl8169_napi;
++
++	if (message_id < tp->num_rx_rings)
++		work_done += rtl_rx(dev, tp, &tp->rx_ring[message_id],
++				    budget, napi);
++
++	if (work_done < budget && napi_complete_done(napi, work_done))
++		rtl8169_enable_hw_interrupt_msix(tp, message_id);
++
++	return work_done;
++}
++
++static int rtl8169_poll_msix_tx(struct napi_struct *napi, int budget)
++{
++	struct net_device *dev = napi->dev;
++	struct rtl8169_private *tp;
++
++	tp = netdev_priv(dev);
++
++	/* Currently r8169 only supports a single Tx ring.
++	 * Therefore, we don't need a per-ring Tx processing loop here.
++	 */
++	rtl_tx(dev, tp, budget);
++
++	if (budget && napi_complete_done(napi, 0))
++		rtl8169_enable_hw_interrupt_msix(tp, (int)(napi - tp->rtl8169_napi));
++
++	return 0;
++}
++
++/* Vector-map MSI-X: RX queue N on vector N, TX and link change on the
++ * chip's vec_map vectors. NAPI is only allocated for the data path.
++ */
++static void r8169_init_napi(struct rtl8169_private *tp)
++{
++	int i;
++
++	if (tp->irq_nvecs > 1) {
++		for (i = 0; i < tp->num_rx_rings; i++) {
++			netif_napi_add(tp->dev, &tp->rtl8169_napi[i],
++				       rtl8169_poll_msix_rx);
++			netif_napi_set_irq(&tp->rtl8169_napi[i],
++					   pci_irq_vector(tp->pci_dev, i));
++		}
++		netif_napi_add_tx(tp->dev,
++				  &tp->rtl8169_napi[tp->vec_map->tx],
++				  rtl8169_poll_msix_tx);
++		netif_napi_set_irq(&tp->rtl8169_napi[tp->vec_map->tx],
++				   pci_irq_vector(tp->pci_dev, tp->vec_map->tx));
++	} else {
++		netif_napi_add(tp->dev, &tp->rtl8169_napi[0], rtl8169_poll);
++		netif_napi_set_irq(&tp->rtl8169_napi[0],
++				   pci_irq_vector(tp->pci_dev, 0));
++	}
++}
++
+ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ {
+ 	const struct rtl_chip_info *chip;
+@@ -5394,7 +6338,10 @@ static int rtl_init_one(struct pci_dev *
+ 	u32 txconfig;
+ 	u16 xid;
+ 
+-	dev = devm_alloc_etherdev(&pdev->dev, sizeof (*tp));
++	dev = devm_alloc_etherdev_mqs(&pdev->dev, sizeof(*tp),
++				      R8169_MAX_TX_QUEUES,
++				      R8169_MAX_RX_QUEUES);
++
+ 	if (!dev)
+ 		return -ENOMEM;
+ 
+@@ -5459,6 +6406,13 @@ static int rtl_init_one(struct pci_dev *
+ 	tp->dash_type = rtl_get_dash_type(tp);
+ 	tp->dash_enabled = rtl_dash_is_enabled(tp);
+ 
++	if (rtl_hw_support_rss(tp)) {
++		tp->rss_data = devm_kzalloc(&pdev->dev, sizeof(*tp->rss_data),
++					    GFP_KERNEL);
++		if (!tp->rss_data)
++			return -ENOMEM;
++	}
++
+ 	tp->cp_cmd = RTL_R16(tp, CPlusCmd) & CPCMD_MASK;
+ 
+ 	if (sizeof(dma_addr_t) > 4 && tp->mac_version >= RTL_GIGA_MAC_VER_18 &&
+@@ -5473,11 +6427,17 @@ static int rtl_init_one(struct pci_dev *
+ 
+ 	rtl_hw_reset(tp);
+ 
++	rtl_setup_rx_params(tp);
++	tp->vec_map = rtl_get_vec_map(tp);
++
+ 	rc = rtl_alloc_irq(tp);
+ 	if (rc < 0)
+ 		return dev_err_probe(&pdev->dev, rc, "Can't allocate interrupt\n");
+ 
+-	tp->irq = pci_irq_vector(pdev, 0);
++	rtl8169_set_rx_ring_num(tp);
++
++	if (rtl_hw_support_rss(tp))
++		rtl8169_init_rss(tp);
+ 
+ 	INIT_WORK(&tp->wk.work, rtl_task);
+ 	disable_work(&tp->wk.work);
+@@ -5486,13 +6446,16 @@ static int rtl_init_one(struct pci_dev *
+ 
+ 	dev->ethtool_ops = &rtl8169_ethtool_ops;
+ 
+-	netif_napi_add(dev, &tp->napi, rtl8169_poll);
+-
+ 	dev->hw_features = NETIF_F_IP_CSUM | NETIF_F_RXCSUM |
+ 			   NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_RX;
+ 	dev->vlan_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_TSO;
+ 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+ 
++	if (rtl_hw_support_rss(tp) && tp->num_rx_rings > 1) {
++		dev->hw_features |= NETIF_F_RXHASH;
++		dev->features |= NETIF_F_RXHASH;
++	}
++
+ 	/*
+ 	 * Pretend we are using VLANs; This bypasses a nasty bug where
+ 	 * Interrupts stop flowing on high load on 8110SCd controllers.
+@@ -5548,6 +6511,10 @@ static int rtl_init_one(struct pci_dev *
+ 	if (jumbo_max)
+ 		dev->max_mtu = jumbo_max;
+ 
++	rc = netif_set_real_num_queues(tp->dev, 1, tp->num_rx_rings);
++	if (rc < 0)
++		return dev_err_probe(&pdev->dev, rc, "set tx/rx num failure\n");
++
+ 	rtl_set_irq_mask(tp);
+ 
+ 	tp->counters = dmam_alloc_coherent (&pdev->dev, sizeof(*tp->counters),
+@@ -5562,9 +6529,26 @@ static int rtl_init_one(struct pci_dev *
+ 	if (rc)
+ 		return rc;
+ 
++	tp->rx_ring = kcalloc(tp->num_rx_rings, sizeof(struct rtl8169_rx_ring),
++			      GFP_KERNEL);
++	if (!tp->rx_ring)
++		return -ENOMEM;
++
++	for (int i = 0; i < tp->num_rx_rings; i++)
++		u64_stats_init(&tp->rx_ring[i].stats.syncp);
++
++	tp->rtl8169_napi = kcalloc(tp->irq_nvecs, sizeof(struct napi_struct),
++				   GFP_KERNEL);
++	if (!tp->rtl8169_napi) {
++		rc = -ENOMEM;
++		goto err_free_rx_ring;
++	}
++
++	r8169_init_napi(tp);
++
+ 	rc = register_netdev(dev);
+ 	if (rc)
+-		return rc;
++		goto err_free_napi;
+ 
+ 	if (IS_ENABLED(CONFIG_R8169_LEDS)) {
+ 		if (rtl_is_8125(tp))
+@@ -5573,8 +6557,9 @@ static int rtl_init_one(struct pci_dev *
+ 			tp->leds = rtl8168_init_leds(dev);
+ 	}
+ 
+-	netdev_info(dev, "%s, %pM, XID %03x, IRQ %d\n",
+-		    chip->name, dev->dev_addr, xid, tp->irq);
++	netdev_info(dev, "%s, %pM, XID %03x, IRQ %d (%u total)\n",
++		    chip->name, dev->dev_addr, xid,
++		    pci_irq_vector(pdev, 0), tp->irq_nvecs);
+ 
+ 	if (jumbo_max)
+ 		netdev_info(dev, "jumbo features [frames: %d bytes, tx checksumming: %s]\n",
+@@ -5591,6 +6576,12 @@ static int rtl_init_one(struct pci_dev *
+ 		pm_runtime_put_sync(&pdev->dev);
+ 
+ 	return 0;
++
++err_free_napi:
++	r8169_free_napi(tp);
++err_free_rx_ring:
++	kfree(tp->rx_ring);
++	return rc;
+ }
+ 
+ static struct pci_driver rtl8169_pci_driver = {

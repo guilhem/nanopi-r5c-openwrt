@@ -1,0 +1,106 @@
+From 994443de60baf3079300e4269b012021eec86f49 Mon Sep 17 00:00:00 2001
+From: Sean Wang <sean.wang@mediatek.com>
+Date: Wed, 1 Apr 2026 13:23:22 -0500
+Subject: [PATCH] wifi: mt76: mt792x: report txpower for the requested vif link
+
+mt792x currently reports txpower from the generic PHY cached state,
+which may not match the requested vif/link context.
+
+Resolve the requested link channel and derive txpower from that channel
+instead, with fallback to the current PHY chandef if no valid chanctx is
+available.
+
+Reported-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Closes: https://lore.kernel.org/linux-wireless/20260130215839.53270-1-lucid_duck@justthetip.ca/
+Tested-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Tested-by: Satadru Pramanik <satadru@gmail.com>
+Signed-off-by: Sean Wang <sean.wang@mediatek.com>
+Link: https://patch.msgid.link/20260401182322.64355-3-sean.wang@kernel.org
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+Backport of openwrt/mt76 994443de60baf3079300e4269b012021eec86f49.
+Only hunk positions were refreshed for OpenWrt 25.12.6.
+
+--- a/mt7921/main.c
++++ b/mt7921/main.c
+@@ -1556,7 +1556,7 @@
+ 	.wake_tx_queue = mt76_wake_tx_queue,
+ 	.release_buffered_frames = mt76_release_buffered_frames,
+ 	.channel_switch_beacon = mt7921_channel_switch_beacon,
+-	.get_txpower = mt76_get_txpower,
++	.get_txpower = mt792x_get_txpower,
+ 	.get_stats = mt792x_get_stats,
+ 	.get_et_sset_count = mt792x_get_et_sset_count,
+ 	.get_et_strings = mt792x_get_et_strings,
+--- a/mt7925/main.c
++++ b/mt7925/main.c
+@@ -2479,7 +2479,7 @@
+ 	.wake_tx_queue = mt76_wake_tx_queue,
+ 	.release_buffered_frames = mt76_release_buffered_frames,
+ 	.channel_switch_beacon = mt7925_channel_switch_beacon,
+-	.get_txpower = mt76_get_txpower,
++	.get_txpower = mt792x_get_txpower,
+ 	.get_stats = mt792x_get_stats,
+ 	.get_et_sset_count = mt792x_get_et_sset_count,
+ 	.get_et_strings = mt792x_get_et_strings,
+--- a/mt792x.h
++++ b/mt792x.h
+@@ -397,6 +397,8 @@
+ void mt792x_csa_timer(struct timer_list *timer);
+ void mt792x_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		  u32 queues, bool drop);
++int mt792x_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++		       unsigned int link_id, int *dbm);
+ int mt792x_assign_vif_chanctx(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_bss_conf *link_conf,
+--- a/mt792x_core.c
++++ b/mt792x_core.c
+@@ -330,6 +330,47 @@
+ }
+ EXPORT_SYMBOL_GPL(mt792x_flush);
+ 
++int mt792x_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++		       unsigned int link_id, int *dbm)
++{
++	struct mt76_power_limits limits = {};
++	struct ieee80211_bss_conf *link_conf;
++	struct ieee80211_channel *chan;
++	struct mt792x_bss_conf *mconf;
++	struct mt792x_vif *mvif;
++	struct mt76_phy *phy;
++	s8 max_power;
++
++	if (!vif)
++		return mt76_get_txpower(hw, vif, link_id, dbm);
++
++	mvif = (struct mt792x_vif *)vif->drv_priv;
++	phy = mvif->phy->mt76;
++
++	mt792x_mutex_acquire(mvif->phy->dev);
++
++	link_conf = mt792x_vif_to_bss_conf(vif, link_id);
++	mconf = link_conf ? mt792x_link_conf_to_mconf(link_conf) : NULL;
++	if (mconf && mconf->mt76.ctx && mconf->mt76.ctx->def.chan)
++		chan = mconf->mt76.ctx->def.chan;
++	else
++		/* Fall back to the current PHY chandef if the requested link
++		 * does not have a valid channel context.
++		 */
++		chan = phy->chandef.chan;
++
++	mt792x_mutex_release(mvif->phy->dev);
++
++	if (!chan)
++		return -EINVAL;
++
++	max_power = mt76_connac_get_rate_power_limit(phy, chan, &limits);
++	*dbm = DIV_ROUND_UP(max_power, 2);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt792x_get_txpower);
++
+ int mt792x_assign_vif_chanctx(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_bss_conf *link_conf,

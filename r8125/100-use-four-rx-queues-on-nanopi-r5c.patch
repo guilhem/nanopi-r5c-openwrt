@@ -1,0 +1,29 @@
+Subject: [PATCH] r8125: use all four RTL8125B RX rings on the NanoPi R5C
+SPDX-License-Identifier: GPL-2.0-only
+
+Linux 6.12 selects two RSS queues on a four-core system. Keep the
+driver's MSI-X, ring limit and TX checks. Preserve the single-queue
+default for crash kernels.
+
+--- a/src/r8125_n.c
++++ b/src/r8125_n.c
+@@ -37,6 +37,7 @@
+  */
+ 
++#include <linux/of.h>
+ #include <linux/module.h>
+ #include <linux/version.h>
+ #include <linux/pci.h>
+ #include <linux/netdevice.h>
+@@ -15162,6 +15163,11 @@
+ #else
+         if (tp->HwSuppRssVer > 0 && tp->HwCurrIsrVer > 1) {
+                 u8 rss_queue_num = netif_get_num_default_rss_queues();
++
++                if (rss_queue_num > 1 && tp->mcfg == CFG_METHOD_5 &&
++                    num_online_cpus() == 4 && of_machine_is_compatible("friendlyarm,nanopi-r5c"))
++                        rss_queue_num = 4;
++
+                 tp->num_rx_rings = (tp->HwSuppNumRxQueues > rss_queue_num)?
+                                    rss_queue_num : tp->HwSuppNumRxQueues;
+ 

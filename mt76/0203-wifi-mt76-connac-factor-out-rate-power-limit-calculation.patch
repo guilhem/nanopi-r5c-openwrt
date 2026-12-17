@@ -1,0 +1,99 @@
+From 1e05654e6aecead4e12e0b06dcaa3ac247af9388 Mon Sep 17 00:00:00 2001
+From: Sean Wang <sean.wang@mediatek.com>
+Date: Wed, 1 Apr 2026 13:23:21 -0500
+Subject: [PATCH] wifi: mt76: connac: factor out rate power limit calculation
+
+Factor out the per-channel rate power limit calculation into a shared
+helper.
+
+This avoids duplicating the same regulatory, SAR and rate-limit logic in
+multiple paths.
+
+Reported-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Closes: https://lore.kernel.org/linux-wireless/20260130215839.53270-1-lucid_duck@justthetip.ca/
+Tested-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Tested-by: Satadru Pramanik <satadru@gmail.com>
+Co-developed-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Signed-off-by: Devin Wittmayer <lucid_duck@justthetip.ca>
+Signed-off-by: Sean Wang <sean.wang@mediatek.com>
+Link: https://patch.msgid.link/20260401182322.64355-2-sean.wang@kernel.org
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+Backport of openwrt/mt76 1e05654e6aecead4e12e0b06dcaa3ac247af9388.
+OpenWrt 25.12.6 has no mt76_connac_set_txpower_cur() in its rate
+loop. Preserve its use of the limits array, move the existing power
+calculation into the upstream helper and remove the unused local.
+
+--- a/mt76_connac.h
++++ b/mt76_connac.h
+@@ -431,6 +431,9 @@
+ void mt76_connac_gen_ppe_thresh(u8 *he_ppet, int nss, enum nl80211_band band);
+ int mt76_connac_init_tx_queues(struct mt76_phy *phy, int idx, int n_desc,
+ 			       int ring_base, void *wed, u32 flags);
++s8 mt76_connac_get_rate_power_limit(struct mt76_phy *phy,
++				    struct ieee80211_channel *chan,
++				    struct mt76_power_limits *limits);
+ 
+ void mt76_connac_write_hw_txp(struct mt76_dev *dev,
+ 			      struct mt76_tx_info *tx_info,
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -2156,7 +2156,7 @@
+ 		209, 211, 213, 215, 217, 219, 221,
+ 		225, 227, 229, 233
+ 	};
+-	int i, n_chan, batch_size, idx = 0, tx_power, last_ch, err = 0;
++	int i, n_chan, batch_size, idx = 0, last_ch, err = 0;
+ 	struct mt76_connac_sku_tlv sku_tlbv;
+ 	struct mt76_power_limits *limits;
+ 	const u8 *ch_list;
+@@ -2166,9 +2166,6 @@
+ 		return -ENOMEM;
+ 
+ 	sku_len = is_connac2(dev) ? sizeof(sku_tlbv) : sizeof(sku_tlbv) - 92;
+-	tx_power = 2 * phy->hw->conf.power_level;
+-	if (!tx_power)
+-		tx_power = 127;
+ 
+ 	if (band == NL80211_BAND_2GHZ) {
+ 		n_chan = ARRAY_SIZE(chan_list_2ghz);
+@@ -2225,14 +2222,8 @@
+ 				.hw_value = ch_list[idx],
+ 				.band = band,
+ 			};
+-			s8 reg_power, sar_power;
+ 
+-			reg_power = mt76_connac_get_ch_power(phy, &chan,
+-							     tx_power);
+-			sar_power = mt76_get_sar_power(phy, &chan, reg_power);
+-
+-			mt76_get_rate_power_limits(phy, &chan, limits,
+-						   sar_power);
++			mt76_connac_get_rate_power_limit(phy, &chan, limits);
+ 
+ 			tx_power_tlv.last_msg = ch_list[idx] == last_ch;
+ 			sku_tlbv.channel = ch_list[idx];
+@@ -2964,6 +2955,23 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac_mcu_rdd_cmd);
+ 
++s8 mt76_connac_get_rate_power_limit(struct mt76_phy *phy,
++				    struct ieee80211_channel *chan,
++				    struct mt76_power_limits *limits)
++{
++	s8 reg_power, sar_power;
++	int tx_power;
++
++	tx_power = 2 * phy->hw->conf.power_level;
++	if (!tx_power)
++		tx_power = 127;
++
++	reg_power = mt76_connac_get_ch_power(phy, chan, tx_power);
++	sar_power = mt76_get_sar_power(phy, chan, reg_power);
++	return mt76_get_rate_power_limits(phy, chan, limits, sar_power);
++}
++EXPORT_SYMBOL_GPL(mt76_connac_get_rate_power_limit);
++
+ static int
+ mt76_connac_mcu_send_ram_firmware(struct mt76_dev *dev,
+ 				  const struct mt76_connac2_fw_trailer *hdr,

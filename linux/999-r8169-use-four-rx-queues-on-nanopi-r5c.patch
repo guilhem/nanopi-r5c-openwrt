@@ -1,0 +1,30 @@
+Subject: [PATCH] r8169: use one RX queue per online core on the NanoPi R5C
+SPDX-License-Identifier: GPL-2.0-only
+
+The OpenWrt 6.12.112 default halves the physical core count above two.
+Use all four RTL8125B RX queues on the R5C. Retain the single-queue
+fallback for insufficient vectors, crash dumps and allocation failures.
+
+---
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/etherdevice.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -5968,6 +5969,11 @@
+ 	if (tp->irq_nvecs >= get_min_irq_nvecs(tp)) {
+ 		unsigned int rss_queue_num = netif_get_num_default_rss_queues();
+ 
++		/* Linux 6.12 halves the default on the four-core R5C. */
++		if (rss_queue_num > 1 && tp->mac_version == RTL_GIGA_MAC_VER_63 &&
++		    of_machine_is_compatible("friendlyarm,nanopi-r5c"))
++			rss_queue_num = num_online_cpus();
++
+ 		tp->num_rx_rings = rounddown_pow_of_two(min(rss_queue_num,
+ 							    tp->hw_supp_num_rx_queues));
+ 		if (tp->num_rx_rings >= 2)
